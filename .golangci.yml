@@ -3,11 +3,19 @@ version: "2"
 
 linters:
   enable:
+    - bodyclose
+    - errorlint
+    - noctx
     - revive
+    - sloglint
 
 formatters:
   enable:
     - gofmt
+    - goimports
   settings:
     gofmt:
       simplify: true
+    goimports:
+      local-prefixes:
+        - github.com/Jdavid77/custom-mcps
