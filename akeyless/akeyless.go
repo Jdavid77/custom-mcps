@@ -20,11 +20,11 @@ var akeylessClient = &http.Client{Timeout: 30 * time.Second}
 func akeylessPost(ctx context.Context, endpoint string, body, out any) error {
 	b, err := json.Marshal(body)
 	if err != nil {
-		return err
+		return fmt.Errorf("encode %s request: %w", endpoint, err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, akeylessAPI+endpoint, bytes.NewReader(b))
 	if err != nil {
-		return err
+		return fmt.Errorf("build %s request: %w", endpoint, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	return send(akeylessClient, req, out)
@@ -43,7 +43,10 @@ func newAkeylessStore(ctx context.Context) (akeylessStore, error) {
 		"access-id":   os.Getenv("AKEYLESS_ACCESS_ID"),
 		"access-key":  os.Getenv("AKEYLESS_ACCESS_KEY"),
 	}, &auth)
-	return akeylessStore{auth.Token}, err
+	if err != nil {
+		return akeylessStore{}, fmt.Errorf("akeyless login: %w", err)
+	}
+	return akeylessStore{auth.Token}, nil
 }
 
 // Delete refuses protected items itself, so no caller can delete them even if
@@ -52,7 +55,10 @@ func (s akeylessStore) Delete(ctx context.Context, name string) error {
 	if strings.HasPrefix(normalizeKey(name), protectedPrefix) {
 		return fmt.Errorf("refusing to delete protected item %s", name)
 	}
-	return akeylessPost(ctx, "/delete-item", map[string]string{"token": s.token, "name": name}, &struct{}{})
+	if err := akeylessPost(ctx, "/delete-item", map[string]string{"token": s.token, "name": name}, &struct{}{}); err != nil {
+		return fmt.Errorf("delete item %s: %w", name, err)
+	}
+	return nil
 }
 
 // DeleteFolder refuses /, protected folders and any folder that still holds
@@ -68,12 +74,15 @@ func (s akeylessStore) DeleteFolder(ctx context.Context, name string) error {
 		Folders []string          `json:"folders"`
 	}
 	if err := akeylessPost(ctx, "/list-items", map[string]string{"token": s.token, "path": name}, &page); err != nil {
-		return err
+		return fmt.Errorf("list %s: %w", name, err)
 	}
 	if len(page.Items) > 0 || len(page.Folders) > 0 {
 		return fmt.Errorf("refusing to delete folder %s: it is not empty", name)
 	}
-	return akeylessPost(ctx, "/folder-delete", map[string]string{"token": s.token, "name": name}, &struct{}{})
+	if err := akeylessPost(ctx, "/folder-delete", map[string]string{"token": s.token, "name": name}, &struct{}{}); err != nil {
+		return fmt.Errorf("delete folder %s: %w", name, err)
+	}
+	return nil
 }
 
 // List lists every Akeyless item and folder under path, in API order.
@@ -102,7 +111,7 @@ func (s akeylessStore) List(ctx context.Context, path string) ([]item, []string,
 				NextPage string   `json:"next_page"`
 			}
 			if err := akeylessPost(ctx, "/list-items", body, &page); err != nil {
-				return nil, nil, err
+				return nil, nil, fmt.Errorf("list %s: %w", folder, err)
 			}
 			added := false
 			for _, it := range page.Items {

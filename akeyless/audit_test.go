@@ -60,36 +60,42 @@ func items(names ...string) []item {
 }
 
 func TestUnused(t *testing.T) {
-	store := &fakeStore{items: items("/apps/used", "/apps/written-without-slash", "/apps/orphan", "/cert-manager/cf")}
-	refs := fakeRefs{keys: []string{"/apps/used", "apps/written-without-slash"}}
-
-	report, err := audit{store, refs}.Unused(context.Background())
-	if err != nil {
-		t.Fatal(err)
+	all := items("/apps/used", "/apps/written-without-slash", "/apps/orphan", "/cert-manager/cf")
+	tests := []struct {
+		name           string
+		refs           fakeRefs
+		wantErr        bool
+		wantUnused     []unusedItem
+		wantTotal      int
+		wantReferenced int
+	}{
+		{
+			name: "reports unreferenced items and marks protected ones",
+			refs: fakeRefs{keys: []string{"/apps/used", "apps/written-without-slash"}},
+			wantUnused: []unusedItem{
+				{"/apps/orphan", "STATIC_SECRET", false},
+				{"/cert-manager/cf", "STATIC_SECRET", true},
+			},
+			wantTotal:      4,
+			wantReferenced: 2,
+		},
+		{name: "reports nothing when references fail", refs: fakeRefs{err: errors.New("k8s down")}, wantErr: true},
 	}
-	want := []unusedItem{
-		{"/apps/orphan", "STATIC_SECRET", false},
-		{"/cert-manager/cf", "STATIC_SECRET", true},
-	}
-	if !slices.Equal(report.Unused, want) {
-		t.Errorf("unused = %v, want %v", report.Unused, want)
-	}
-	if report.TotalItems != 4 || report.ReferencedKeys != 2 {
-		t.Errorf("totals = %d/%d, want 4/2", report.TotalItems, report.ReferencedKeys)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			report, err := audit{&fakeStore{items: all}, tt.refs}.Unused(context.Background())
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, want error: %v", err, tt.wantErr)
+			}
+			if !slices.Equal(report.Unused, tt.wantUnused) {
+				t.Errorf("unused = %v, want %v", report.Unused, tt.wantUnused)
+			}
+			if report.TotalItems != tt.wantTotal || report.ReferencedKeys != tt.wantReferenced {
+				t.Errorf("totals = %d/%d, want %d/%d", report.TotalItems, report.ReferencedKeys, tt.wantTotal, tt.wantReferenced)
+			}
+		})
 	}
 }
-
-func TestUnusedReferenceError(t *testing.T) {
-	store := &fakeStore{items: items("/apps/orphan")}
-	report, err := audit{store, fakeRefs{err: errors.New("k8s down")}}.Unused(context.Background())
-	if err == nil {
-		t.Fatal("want error")
-	}
-	if len(report.Unused) != 0 {
-		t.Errorf("unused = %v, want none", report.Unused)
-	}
-}
-
 func TestDeleteUnused(t *testing.T) {
 	all := items("/apps/used", "/apps/orphan", "/apps/other-orphan", "/cert-manager/cf")
 	refs := fakeRefs{keys: []string{"apps/used"}}
@@ -165,111 +171,150 @@ func orEmpty(s []string) []string {
 	return s
 }
 
+// fakeAkeylessAPI points akeylessAPI at handler until the test ends.
+func fakeAkeylessAPI(t *testing.T, handler http.HandlerFunc) {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	old := akeylessAPI
+	akeylessAPI = srv.URL
+	t.Cleanup(func() {
+		akeylessAPI = old
+		srv.Close()
+	})
+}
+
 func TestAkeylessStoreRefusesProtected(t *testing.T) {
-	calls := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		calls++
-		_, _ = w.Write([]byte("{}"))
-	}))
-	defer srv.Close()
-	old := akeylessAPI
-	akeylessAPI = srv.URL
-	defer func() { akeylessAPI = old }()
-
-	store := akeylessStore{token: "t"}
-	for _, name := range []string{"/cert-manager/cf", "cert-manager/cf", "//cert-manager/cf"} {
-		if err := store.Delete(context.Background(), name); err == nil {
-			t.Errorf("Delete(%q) succeeded, want refusal", name)
-		}
+	tests := []struct {
+		name      string
+		item      string
+		wantErr   bool
+		wantCalls int
+	}{
+		{name: "protected", item: "/cert-manager/cf", wantErr: true},
+		{name: "protected without leading slash", item: "cert-manager/cf", wantErr: true},
+		{name: "protected with double slash", item: "//cert-manager/cf", wantErr: true},
+		{name: "unprotected", item: "/apps/orphan", wantCalls: 1},
 	}
-	if calls != 0 {
-		t.Errorf("store sent %d requests, want none", calls)
-	}
-	if err := store.Delete(context.Background(), "/apps/orphan"); err != nil || calls != 1 {
-		t.Errorf("Delete of unprotected item: err=%v calls=%d, want nil/1", err, calls)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := 0
+			fakeAkeylessAPI(t, func(w http.ResponseWriter, _ *http.Request) {
+				calls++
+				_, _ = w.Write([]byte("{}"))
+			})
+			err := akeylessStore{token: "t"}.Delete(context.Background(), tt.item)
+			if (err != nil) != tt.wantErr || calls != tt.wantCalls {
+				t.Errorf("Delete(%q): err=%v calls=%d, want error: %v, calls: %d", tt.item, err, calls, tt.wantErr, tt.wantCalls)
+			}
+		})
 	}
 }
-
 func TestEmptyFolders(t *testing.T) {
-	store := &fakeStore{
-		items:   items("/apps/used", "/cert-manager/cf"),
-		folders: []string{"/", "/apps", "/apps/old", "/apps/old/deeper", "/gone/", "/cert-manager", "/cert-manager/empty"},
+	tests := []struct {
+		name    string
+		store   *fakeStore
+		wantErr bool
+		want    []string
+	}{
+		{
+			name: "returns empty folders deepest first, leaving out / and protected",
+			store: &fakeStore{
+				items:   items("/apps/used", "/cert-manager/cf"),
+				folders: []string{"/", "/apps", "/apps/old", "/apps/old/deeper", "/gone/", "/cert-manager", "/cert-manager/empty"},
+			},
+			want: []string{"/apps/old/deeper", "/apps/old", "/gone/"},
+		},
+		{
+			name:    "fails when the listing fails",
+			store:   &fakeStore{folders: []string{"/apps/old"}, listErr: errors.New("akeyless down")},
+			wantErr: true,
+		},
 	}
-	report, err := audit{store, fakeRefs{}}.EmptyFolders(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := []string{"/apps/old/deeper", "/apps/old", "/gone/"}
-	if !slices.Equal(report.Folders, want) {
-		t.Errorf("empty folders = %v, want %v", report.Folders, want)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			report, err := audit{tt.store, fakeRefs{}}.EmptyFolders(context.Background())
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, want error: %v", err, tt.wantErr)
+			}
+			if !slices.Equal(report.Folders, tt.want) {
+				t.Errorf("empty folders = %v, want %v", report.Folders, tt.want)
+			}
+		})
 	}
 }
-
 func TestDeleteEmptyFolders(t *testing.T) {
-	store := &fakeStore{
-		items:   items("/apps/used"),
-		folders: []string{"/apps", "/apps/old", "/apps/old/deeper", "/cert-manager"},
-		failOn:  map[string]bool{},
+	folders := []string{"/apps", "/apps/old", "/apps/old/deeper", "/cert-manager"}
+	tests := []struct {
+		name        string
+		names       []string
+		listErr     error
+		wantErr     bool
+		wantDeleted []string
+		wantSkipped []string
+	}{
+		{
+			// deepest first, so a parent is only removed after its children
+			name:        "deletes empty folders deepest first, once each",
+			names:       []string{"/apps/old", "apps/old/deeper", "/apps", "/cert-manager", "/", "/apps/old"},
+			wantDeleted: []string{"/apps/old/deeper", "/apps/old"},
+			wantSkipped: []string{"/apps/old", "/apps", "/cert-manager", "/"},
+		},
+		{name: "deletes nothing when the listing fails", names: []string{"/apps/old"}, listErr: errors.New("akeyless down"), wantErr: true},
 	}
-	out, err := audit{store, fakeRefs{}}.DeleteEmptyFolders(context.Background(),
-		[]string{"/apps/old", "apps/old/deeper", "/apps", "/cert-manager", "/", "/apps/old"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// deepest first, so a parent is only removed after its children
-	if want := []string{"/apps/old/deeper", "/apps/old"}; !slices.Equal(store.deletedFolders, want) {
-		t.Errorf("store deleted %v, want %v", store.deletedFolders, want)
-	}
-	if want := []string{"/apps/old/deeper", "/apps/old"}; !slices.Equal(out.Deleted, want) {
-		t.Errorf("deleted = %v, want %v", out.Deleted, want)
-	}
-	if got, want := names(out.Skipped), []string{"/apps/old", "/apps", "/cert-manager", "/"}; !slices.Equal(got, want) {
-		t.Errorf("skipped = %v, want %v", got, want)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := &fakeStore{items: items("/apps/used"), folders: folders, listErr: tt.listErr}
+			out, err := audit{store, fakeRefs{}}.DeleteEmptyFolders(context.Background(), tt.names)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, want error: %v", err, tt.wantErr)
+			}
+			if !slices.Equal(out.Deleted, tt.wantDeleted) || !slices.Equal(store.deletedFolders, tt.wantDeleted) {
+				t.Errorf("deleted = %v (store saw %v), want %v", out.Deleted, store.deletedFolders, tt.wantDeleted)
+			}
+			if got := names(out.Skipped); !slices.Equal(got, tt.wantSkipped) {
+				t.Errorf("skipped = %v, want %v", got, tt.wantSkipped)
+			}
+		})
 	}
 }
-
-func TestDeleteEmptyFoldersDeletesNothingOnError(t *testing.T) {
-	store := &fakeStore{folders: []string{"/apps/old"}, listErr: errors.New("akeyless down")}
-	if _, err := (audit{store, fakeRefs{}}).DeleteEmptyFolders(context.Background(), []string{"/apps/old"}); err == nil {
-		t.Fatal("want error")
-	}
-	if len(store.deletedFolders) != 0 {
-		t.Errorf("deleted %v, want nothing", store.deletedFolders)
-	}
-}
-
 func TestAkeylessStoreDeleteFolderGuards(t *testing.T) {
-	var deletes int
-	listing := `{"items":[{"item_name":"/apps/old/x","item_type":"STATIC_SECRET"}]}`
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/list-items":
-			_, _ = w.Write([]byte(listing))
-		case "/folder-delete":
-			deletes++
-			_, _ = w.Write([]byte("{}"))
-		}
-	}))
-	defer srv.Close()
-	old := akeylessAPI
-	akeylessAPI = srv.URL
-	defer func() { akeylessAPI = old }()
-
-	store := akeylessStore{token: "t"}
-	for _, name := range []string{"/", "", "/cert-manager", "cert-manager/", "/cert-manager/sub", "/apps/old"} {
-		if err := store.DeleteFolder(context.Background(), name); err == nil {
-			t.Errorf("DeleteFolder(%q) succeeded, want refusal", name)
-		}
+	const (
+		empty      = `{"items":[],"folders":[]}`
+		withItem   = `{"items":[{"item_name":"/apps/old/x","item_type":"STATIC_SECRET"}]}`
+		withFolder = `{"items":[],"folders":["/apps/old/sub"]}`
+	)
+	tests := []struct {
+		name        string
+		folder      string
+		listing     string
+		wantErr     bool
+		wantDeletes int
+	}{
+		{name: "root", folder: "/", listing: empty, wantErr: true},
+		{name: "empty name", folder: "", listing: empty, wantErr: true},
+		{name: "protected", folder: "/cert-manager", listing: empty, wantErr: true},
+		{name: "protected without leading slash", folder: "cert-manager/", listing: empty, wantErr: true},
+		{name: "under protected", folder: "/cert-manager/sub", listing: empty, wantErr: true},
+		{name: "holds an item", folder: "/apps/old", listing: withItem, wantErr: true},
+		{name: "holds a subfolder", folder: "/apps/old", listing: withFolder, wantErr: true},
+		{name: "empty folder", folder: "/apps/old", listing: empty, wantDeletes: 1},
 	}
-	listing = `{"items":[],"folders":["/apps/old/sub"]}`
-	if err := store.DeleteFolder(context.Background(), "/apps/old"); err == nil {
-		t.Error("DeleteFolder with a subfolder succeeded, want refusal")
-	}
-	if deletes != 0 {
-		t.Fatalf("store sent %d folder deletes, want none", deletes)
-	}
-	listing = `{"items":[],"folders":[]}`
-	if err := store.DeleteFolder(context.Background(), "/apps/old"); err != nil || deletes != 1 {
-		t.Errorf("DeleteFolder of empty folder: err=%v deletes=%d, want nil/1", err, deletes)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			deletes := 0
+			fakeAkeylessAPI(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/list-items":
+					_, _ = w.Write([]byte(tt.listing))
+				case "/folder-delete":
+					deletes++
+					_, _ = w.Write([]byte("{}"))
+				}
+			})
+			err := akeylessStore{token: "t"}.DeleteFolder(context.Background(), tt.folder)
+			if (err != nil) != tt.wantErr || deletes != tt.wantDeletes {
+				t.Errorf("DeleteFolder(%q): err=%v deletes=%d, want error: %v, deletes: %d", tt.folder, err, deletes, tt.wantErr, tt.wantDeletes)
+			}
+		})
 	}
 }

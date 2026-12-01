@@ -33,7 +33,10 @@ func send(c *http.Client, req *http.Request, out any) error {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 500))
 		return fmt.Errorf("%s returned %d: %s", req.URL, resp.StatusCode, body)
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		return fmt.Errorf("decode %s response: %w", req.URL, err)
+	}
+	return nil
 }
 
 type listIn struct {
@@ -76,7 +79,8 @@ func findUnused(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.C
 		for i, u := range report.Unused {
 			names[i] = u.Name
 		}
-		logger.InfoContext(ctx, "found unused secrets", "total_items", report.TotalItems, "referenced_keys", report.ReferencedKeys, "unused", names)
+		logger.InfoContext(ctx, "found unused secrets", "total_items", report.TotalItems, "referenced_keys", report.ReferencedKeys, "unused", len(names))
+		logger.DebugContext(ctx, "unused secrets", "names", names)
 	}
 	return nil, report, err
 }
@@ -102,7 +106,8 @@ func findEmptyFolders(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (
 	}
 	report, err := a.EmptyFolders(ctx)
 	if err == nil {
-		logger.InfoContext(ctx, "found empty folders", "folders", report.Folders)
+		logger.InfoContext(ctx, "found empty folders", "folders", len(report.Folders))
+		logger.DebugContext(ctx, "empty folders", "names", report.Folders)
 	}
 	return nil, report, err
 }
@@ -122,9 +127,9 @@ func deleteEmptyFolders(ctx context.Context, _ *mcp.CallToolRequest, in deleteFo
 }
 
 // logDeletes writes one line per name, so the logs keep an audit trail of what an agent asked to delete and
-// what happened to each name. Deletions are logged at warn, since they cannot be undone
+// what happened to each name. Deletions are logged at warn, since they cannot be undone.
 func logDeletes(ctx context.Context, kind string, requested []string, report deleteReport) {
-	logger.InfoContext(ctx, "delete requested", "kind", kind, "names", requested)
+	logger.InfoContext(ctx, "delete requested", "kind", kind, "count", len(requested))
 	for _, name := range report.Deleted {
 		logger.WarnContext(ctx, "deleted", "kind", kind, "name", name)
 	}
@@ -141,7 +146,7 @@ func main() {
 	server.AddReceivingMiddleware(mcplog.Middleware(logger))
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "list_items",
-		Description: "List Akeyless item names (not values) under a path, including subfolders.",
+		Description: "List Akeyless item names (not values) under a path, including subfolders. Returns each item's name and type.",
 	}, listItems)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "find_unused_secrets",
@@ -149,7 +154,7 @@ func main() {
 	}, findUnused)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "delete_unused_secrets",
-		Description: "Delete, in one call, Akeyless items that find_unused_secrets reports as unused. The server checks each name again first and skips any that an ExternalSecret references, that does not exist, or that is under /cert-manager/. Treat deletion as permanent.",
+		Description: "Delete, in one call, Akeyless items that find_unused_secrets reports as unused. The server checks each name again first and skips any that an ExternalSecret references, that does not exist, or that is under /cert-manager/. Returns the names deleted, and the names skipped or failed with a reason for each. Treat deletion as permanent.",
 	}, deleteUnused)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "find_empty_folders",
@@ -157,7 +162,7 @@ func main() {
 	}, findEmptyFolders)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "delete_empty_folders",
-		Description: "Delete, in one call, Akeyless folders that find_empty_folders reports, deepest first. The server checks each folder again and skips any that is not empty, does not exist, is / or is under /cert-manager.",
+		Description: "Delete, in one call, Akeyless folders that find_empty_folders reports, deepest first. The server checks each folder again and skips any that is not empty, does not exist, is / or is under /cert-manager. Returns the folders deleted, and the folders skipped or failed with a reason for each.",
 	}, deleteEmptyFolders)
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true, Logger: mcplog.SDK("akeyless")}))

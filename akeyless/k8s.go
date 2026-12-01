@@ -23,7 +23,7 @@ type bearer struct{ next http.RoundTripper }
 func (b bearer) RoundTrip(req *http.Request) (*http.Response, error) {
 	token, err := os.ReadFile(saDir + "/token")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read service account token: %w", err)
 	}
 	req = req.Clone(req.Context())
 	req.Header.Set("Authorization", "Bearer "+string(token))
@@ -33,7 +33,7 @@ func (b bearer) RoundTrip(req *http.Request) (*http.Response, error) {
 var k8sClient = sync.OnceValues(func() (*http.Client, error) {
 	ca, err := os.ReadFile(saDir + "/ca.crt")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read cluster CA: %w", err)
 	}
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(ca) {
@@ -51,9 +51,12 @@ func k8sList(ctx context.Context, version, resource string, out any) error {
 	url := fmt.Sprintf("%s/apis/external-secrets.io/%s/%s", k8sAPI, version, resource)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("build %s request: %w", resource, err)
 	}
-	return send(c, req, out)
+	if err := send(c, req, out); err != nil {
+		return fmt.Errorf("list %s: %w", resource, err)
+	}
+	return nil
 }
 
 // externalSecretRefs is a referenceSource reading the keys ExternalSecrets point at.

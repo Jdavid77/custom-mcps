@@ -3,6 +3,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 )
@@ -61,7 +62,7 @@ func normalizeKey(key string) string {
 func (a audit) Unused(ctx context.Context) (unusedReport, error) {
 	refs, err := a.refs.Keys(ctx)
 	if err != nil {
-		return unusedReport{}, err
+		return unusedReport{}, fmt.Errorf("find referenced keys: %w", err)
 	}
 	used := map[string]bool{}
 	for key := range refs {
@@ -69,7 +70,7 @@ func (a audit) Unused(ctx context.Context) (unusedReport, error) {
 	}
 	all, _, err := a.store.List(ctx, "/")
 	if err != nil {
-		return unusedReport{}, err
+		return unusedReport{}, fmt.Errorf("find unused items: %w", err)
 	}
 	report := unusedReport{TotalItems: len(all), ReferencedKeys: len(used), Unused: []unusedItem{}}
 	for _, it := range all {
@@ -87,7 +88,7 @@ func (a audit) Unused(ctx context.Context) (unusedReport, error) {
 func (a audit) DeleteUnused(ctx context.Context, names []string) (deleteReport, error) {
 	report, err := a.Unused(ctx)
 	if err != nil {
-		return deleteReport{}, err
+		return deleteReport{}, fmt.Errorf("recheck unused items: %w", err)
 	}
 	unused := map[string]unusedItem{}
 	for _, it := range report.Unused {
@@ -137,7 +138,7 @@ type emptyFoldersReport struct {
 func (a audit) emptyFolders(ctx context.Context) (map[string]string, error) {
 	all, folders, err := a.store.List(ctx, "/")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("find empty folders: %w", err)
 	}
 	empty := map[string]string{}
 	for _, f := range folders {
@@ -181,7 +182,7 @@ func (a audit) EmptyFolders(ctx context.Context) (emptyFoldersReport, error) {
 func (a audit) DeleteEmptyFolders(ctx context.Context, names []string) (deleteReport, error) {
 	empty, err := a.emptyFolders(ctx)
 	if err != nil {
-		return deleteReport{}, err
+		return deleteReport{}, fmt.Errorf("recheck empty folders: %w", err)
 	}
 	names = slices.Clone(names)
 	sortDeepestFirst(names, normalizeFolder)

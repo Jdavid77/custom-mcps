@@ -30,6 +30,7 @@ Lists [Akeyless](https://www.akeyless.io) item names (never values), finds the o
 | `AKEYLESS_ACCESS_ID` | Access ID of an API key with `list` on the paths to scan, plus `delete` for `delete_unused_secrets` and `delete_empty_folders` |
 | `AKEYLESS_ACCESS_KEY` | Its access key |
 | `AKEYLESS_API_URL` | Optional, defaults to `https://api.akeyless.io` |
+| `LOG_LEVEL` | Optional: `debug`, `info`, `warn` or `error`, defaults to `info` |
 
 `find_unused_secrets` reads ExternalSecrets from the Kubernetes API, so the pod's ServiceAccount needs:
 
@@ -52,6 +53,7 @@ Sends notifications through [Pushover](https://pushover.net).
 |---|---|
 | `PUSHOVER_TOKEN` | Application token |
 | `PUSHOVER_USER_KEY` | User key to notify |
+| `LOG_LEVEL` | Optional: `debug`, `info`, `warn` or `error`, defaults to `info` |
 
 ## Running locally
 

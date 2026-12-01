@@ -57,28 +57,32 @@ func callTool(t *testing.T, name string) map[string]any {
 	return lines[0]
 }
 
-func TestMiddlewareLogsToolCall(t *testing.T) {
-	line := callTool(t, "ok")
-	if line["level"] != "INFO" || line["tool"] != "ok" || line["error"] != nil {
-		t.Errorf("unexpected line: %v", line)
+func TestMiddleware(t *testing.T) {
+	tests := []struct {
+		name      string
+		tool      string
+		wantLevel string
+		wantError string // empty means no error field
+	}{
+		{name: "successful call", tool: "ok", wantLevel: "INFO"},
+		{name: "failed tool", tool: "fails", wantLevel: "ERROR", wantError: "akeyless returned 401"},
+		// An unknown tool is a protocol error: the SDK hands the middleware a nil
+		// *CallToolResult, which must be logged, not dereferenced
+		{name: "unknown tool", tool: "nope", wantLevel: "ERROR", wantError: "nope"},
 	}
-	if _, ok := line["duration_ms"]; !ok {
-		t.Errorf("no duration_ms: %v", line)
-	}
-}
-
-func TestMiddlewareLogsFailedToolAsError(t *testing.T) {
-	line := callTool(t, "fails")
-	if line["level"] != "ERROR" || line["tool"] != "fails" || !strings.Contains(line["error"].(string), "akeyless returned 401") {
-		t.Errorf("unexpected line: %v", line)
-	}
-}
-
-// An unknown tool is a protocol error: the SDK hands the middleware a nil
-// *CallToolResult, which must be logged, not dereferenced
-func TestMiddlewareLogsUnknownTool(t *testing.T) {
-	line := callTool(t, "nope")
-	if line["level"] != "ERROR" || line["tool"] != "nope" || line["error"] == nil {
-		t.Errorf("unexpected line: %v", line)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			line := callTool(t, tt.tool)
+			if line["level"] != tt.wantLevel || line["tool"] != tt.tool {
+				t.Errorf("unexpected line: %v", line)
+			}
+			if _, ok := line["duration_ms"]; !ok {
+				t.Errorf("no duration_ms: %v", line)
+			}
+			msg, _ := line["error"].(string)
+			if tt.wantError == "" && line["error"] != nil || !strings.Contains(msg, tt.wantError) {
+				t.Errorf("error = %v, want it to contain %q", line["error"], tt.wantError)
+			}
+		})
 	}
 }
