@@ -1,3 +1,4 @@
+// Command akeyless is an MCP server that lists Akeyless item names and finds and deletes the items and folders nothing in the cluster uses.
 package main
 
 import (

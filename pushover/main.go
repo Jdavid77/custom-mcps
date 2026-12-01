@@ -1,3 +1,4 @@
+// Command pushover is an MCP server that sends notifications through Pushover.
 package main
 
 import (
